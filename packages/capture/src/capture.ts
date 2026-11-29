@@ -8,14 +8,14 @@
  * playable file up to its last fragment.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, rmSync, statSync, type Stats } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdirSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { isWaylandSession, hasDevice, SCREEN_RECORDING_HINT } from "./check.js";
 import { trackChild } from "./children.js";
 import { xEnv } from "./xauth.js";
 import { buildFfmpegArgs, pickH264Encoder, type AudioInput, type CapturePlan, type H264Encoder, type Rect, type VideoInput } from "./ffmpegArgs.js";
 import { currentPlatform, ffmpegPath, ffprobePath, realRunner, sleep, type Runner } from "./proc.js";
-import { samplesToEvents, startPointerSampler, type PointerSampler } from "./sidecar.js";
+import { samplesToEvents, samplesToEventsInSegments, startPointerSampler, type PointerSampler, type RecordedSegment } from "./sidecar.js";
 import {
   avfoundationScreens,
   linuxScreens,
@@ -321,6 +321,18 @@ export function removeFailedOutput(path: string, before: Stats | null): void {
   rmSync(path, { force: true });
 }
 
+/** Joins video segments into one file without re-encoding them. */
+async function concatSegments(ffmpeg: string, paths: readonly string[], outPath: string, listDir: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const listPath = join(listDir, "concat.txt");
+  writeFileSync(listPath, `${paths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n")}\n`, "utf8");
+  const r = await realRunner(
+    ffmpeg,
+    ["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", outPath],
+    env,
+  );
+  if (r.status !== 0) throw new Error(`ffmpeg concat failed${r.stderr.trim() ? `: ${r.stderr.trim()}` : ""}`);
+}
+
 export interface StartOptionsInternal {
   env?: NodeJS.ProcessEnv;
 }
@@ -359,10 +371,13 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
   const warnings = [...resolved.warnings];
   const existingOutput = statOrNull(outPath);
   let launched: Launched | null = null;
+  let usedPlan: CapturePlan | null = null;
   let lastError: StartError | null = null;
+  const launchEnv = platform === "linux" ? xEnv(env, xDisplay) : env;
   for (const { plan, label } of resolved.plans) {
     try {
-      launched = await launch(ffmpeg, buildFfmpegArgs(plan), platform === "linux" ? xEnv(env, xDisplay) : env);
+      launched = await launch(ffmpeg, buildFfmpegArgs(plan), launchEnv);
+      usedPlan = plan;
       if (lastError) warnings.push(`${resolved.plans[0].label} could not start, recorded with ${label} instead: ${tail(lastError.stderr, 2)}`);
       break;
     } catch (err) {
@@ -378,46 +393,142 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
     throw new Error(`${lastError?.message ?? "ffmpeg did not start"}${detail ? `:\n${detail}` : ""}${hint}`);
   }
 
-  const l = launched;
+  const firstStart = launched.startedAt;
+  const resumePlan = usedPlan;
+  let current: Launched = launched;
+  let currentPath = outPath;
+  let currentMaxSeconds = options.maxSeconds;
+  let state: "recording" | "paused" = "recording";
+  // Once the capture has been paused, each finished stretch is a segment with its own file.
+  const segments: RecordedSegment[] = [];
+  const segmentFiles: string[] = [];
+  const segDir = join(dirname(outPath), `.${basename(outPath)}.segments`);
+  const stoppedOnPurpose = new WeakSet<Launched>();
   let stopRequestedAt: number | null = null;
   let finished: Promise<CaptureResult> | null = null;
   let aborted: Promise<void> | null = null;
-  const ended = l.exited.then(() => undefined);
+  let busy: Promise<void> = Promise.resolve(); // pause() and resume() run one at a time
+  let markEnded: () => void = () => {};
+  const ended = new Promise<void>((resolveEnded) => {
+    markEnded = resolveEnded;
+  });
+  const watch = (segment: Launched) => {
+    void segment.exited.then(() => {
+      if (!stoppedOnPurpose.has(segment)) markEnded();
+    });
+  };
+  watch(current);
+
+  function serial(fn: () => Promise<void>): Promise<void> {
+    const run = busy.then(fn);
+    busy = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  const pauseNow = async (): Promise<void> => {
+    if (state === "paused") return;
+    const segment = current;
+    const requestedAt = Date.now();
+    stoppedOnPurpose.add(segment);
+    await stopFfmpeg(segment);
+    const exit = await segment.exited;
+    if (segments.length === 0) {
+      // The first segment is moved aside so the final video can take the output name.
+      mkdirSync(segDir, { recursive: true });
+      const first = join(segDir, "seg-0.mp4");
+      if (statOrNull(outPath)) renameSync(outPath, first);
+      currentPath = first;
+    }
+    segments.push({ startedAt: segment.startedAt, endedAt: Math.min(exit.at, requestedAt) });
+    segmentFiles.push(currentPath);
+    state = "paused";
+  };
+
+  const resumeNow = async (): Promise<void> => {
+    if (state === "recording") return;
+    if (!resumePlan) throw new Error("the capture cannot be resumed");
+    let remaining: number | undefined;
+    if (options.maxSeconds !== undefined) {
+      const recordedMs = segments.reduce((n, s) => n + (s.endedAt - s.startedAt), 0);
+      remaining = options.maxSeconds - recordedMs / 1000;
+      if (remaining < 1) throw new Error("the maxSeconds limit has already been reached");
+    }
+    const path = join(segDir, `seg-${segments.length}.mp4`);
+    const next = await launch(ffmpeg, buildFfmpegArgs({ ...resumePlan, output: path, maxSeconds: remaining }), launchEnv);
+    current = next;
+    currentPath = path;
+    currentMaxSeconds = remaining;
+    state = "recording";
+    watch(next);
+  };
+
+  /** Joins the segments into the output file and puts the real length of each on the timeline. */
+  const joinSegments = async (): Promise<void> => {
+    const kept: number[] = [];
+    for (let i = 0; i < segmentFiles.length; i++) {
+      if ((statOrNull(segmentFiles[i])?.size ?? 0) > 0) kept.push(i);
+    }
+    if (kept.length === 0) throw new Error(`ffmpeg wrote no video${tail(current.stderr()) ? `:\n${tail(current.stderr())}` : ""}`);
+    for (const i of kept) {
+      const info = await probe(segmentFiles[i], realRunner, env);
+      if (info?.durationMs != null) segments[i].videoMs = info.durationMs;
+    }
+    if (kept.length === 1) renameSync(segmentFiles[kept[0]], outPath);
+    else await concatSegments(ffmpeg, kept.map((i) => segmentFiles[i]), outPath, segDir, env);
+    const keptSegments = kept.map((i) => segments[i]);
+    segments.length = 0;
+    segments.push(...keptSegments);
+    rmSync(segDir, { recursive: true, force: true });
+  };
 
   const finish = async (): Promise<CaptureResult> => {
     if (stopRequestedAt === null) stopRequestedAt = Date.now();
-    await stopFfmpeg(l);
-    const exit = await l.exited;
+    await busy;
+    if (state === "recording") await stopFfmpeg(current);
+    const exit = await current.exited;
     const { samples, warnings: sidecarWarnings } = await sampler.stop();
     warnings.push(...sidecarWarnings);
+    const wasPaused = segments.length > 0;
+    if (wasPaused) {
+      if (state === "recording") {
+        segments.push({ startedAt: current.startedAt, endedAt: Math.min(exit.at, stopRequestedAt) });
+        segmentFiles.push(currentPath);
+      }
+      await joinSegments();
+    }
     let size = 0;
     try {
       size = statSync(outPath).size;
     } catch {
       // handled below
     }
-    if (size === 0) throw new Error(`ffmpeg wrote no video${tail(l.stderr()) ? `:\n${tail(l.stderr())}` : ""}`);
-    const selfStopped = exit.at < stopRequestedAt;
-    if (selfStopped) {
-      const hitLimit = options.maxSeconds !== undefined && exit.at - l.startedAt >= options.maxSeconds * 1000 - 1500 && exit.code === 0;
-      if (!hitLimit) {
-        warnings.push(
-          resolved.windowCapture
-            ? "the window changed size or closed, so the recording stopped early"
-            : `ffmpeg stopped early (exit ${exit.code ?? exit.signal}): ${tail(l.stderr(), 3)}`,
-        );
+    if (size === 0) throw new Error(`ffmpeg wrote no video${tail(current.stderr()) ? `:\n${tail(current.stderr())}` : ""}`);
+    if (state === "recording") {
+      const selfStopped = exit.at < stopRequestedAt;
+      if (selfStopped) {
+        const hitLimit = currentMaxSeconds !== undefined && exit.at - current.startedAt >= currentMaxSeconds * 1000 - 1500 && exit.code === 0;
+        if (!hitLimit) {
+          warnings.push(
+            resolved.windowCapture
+              ? "the window changed size or closed, so the recording stopped early"
+              : `ffmpeg stopped early (exit ${exit.code ?? exit.signal}): ${tail(current.stderr(), 3)}`,
+          );
+        }
+      } else if (exit.code !== 0 && exit.code !== 255) {
+        warnings.push(`ffmpeg exited with ${exit.code ?? exit.signal}; the file was kept up to its last complete fragment`);
       }
-    } else if (exit.code !== 0 && exit.code !== 255) {
-      warnings.push(`ffmpeg exited with ${exit.code ?? exit.signal}; the file was kept up to its last complete fragment`);
     }
     const info = await probe(outPath, realRunner, env);
     const endedAt = Math.min(exit.at, stopRequestedAt);
     let durationMs = info?.durationMs ?? null;
     if (durationMs === null) {
-      durationMs = Math.max(0, endedAt - l.startedAt);
+      durationMs = wasPaused ? segments.reduce((n, s) => n + (s.videoMs ?? s.endedAt - s.startedAt), 0) : Math.max(0, endedAt - current.startedAt);
       warnings.push("ffprobe was unavailable; the duration comes from the wall clock");
     }
-    const interactions = samplesToEvents(samples, l.startedAt, l.startedAt + durationMs);
+    const interactions = wasPaused ? samplesToEventsInSegments(samples, segments) : samplesToEvents(samples, current.startedAt, current.startedAt + durationMs);
     let geometry: CaptureGeometry | null = resolved.geometry ? { ...resolved.geometry } : null;
     if (!geometry && platform !== "darwin" && info?.width && info.height) {
       geometry = { x: 0, y: 0, width: info.width, height: info.height };
@@ -430,8 +541,16 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
   };
 
   return {
-    startedAt: l.startedAt,
+    startedAt: firstStart,
     ended,
+    pause() {
+      if (aborted || finished) return Promise.reject(new Error("the capture has already stopped"));
+      return serial(pauseNow);
+    },
+    resume() {
+      if (aborted || finished) return Promise.reject(new Error("the capture has already stopped"));
+      return serial(resumeNow);
+    },
     // Both are idempotent: a second stop() returns the first one's result,
     // a second abort() waits for the first. stop() after abort() rejects
     // (there is no file any more); abort() after stop() leaves the finished
@@ -445,12 +564,14 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
       if (finished) return finished.then(() => undefined, () => undefined);
       aborted ??= (async () => {
         if (stopRequestedAt === null) stopRequestedAt = Date.now();
-        if (l.child.exitCode === null && l.child.signalCode === null) {
-          l.child.kill("SIGKILL");
-          await l.exited;
+        await busy;
+        if (current.child.exitCode === null && current.child.signalCode === null) {
+          current.child.kill("SIGKILL");
+          await current.exited;
         }
         await sampler.stop();
         rmSync(outPath, { force: true });
+        rmSync(segDir, { recursive: true, force: true });
       })();
       return aborted;
     },

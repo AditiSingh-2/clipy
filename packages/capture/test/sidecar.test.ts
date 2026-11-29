@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSampleLine, samplesToEvents, type PointerSample } from "../src/sidecar.js";
+import { parseSampleLine, samplesToEvents, samplesToEventsInSegments, type PointerSample } from "../src/sidecar.js";
 import { encodePowerShell, LINUX_POINTER_SCRIPT, MAC_POINTER_SCRIPT, windowsPointerScript } from "../src/scripts.js";
 
 const T0 = 1_700_000_000_000;
@@ -157,5 +157,58 @@ describe("helper scripts", () => {
       expect(script).toMatch(/["']P /);
       expect(script).toMatch(/["']S /);
     }
+  });
+});
+
+
+describe("samplesToEventsInSegments", () => {
+  const at = (t: number, x: number, buttons = 0): PointerSample => ({ t, x, y: 0, buttons });
+
+  it("matches samplesToEvents when there is one segment", () => {
+    const samples = [at(1000, 1), at(1500, 2), at(2000, 3)];
+    expect(samplesToEventsInSegments(samples, [{ startedAt: 1000, endedAt: 2000 }])).toEqual(samplesToEvents(samples, 1000, 2000));
+  });
+
+  it("drops samples taken while paused", () => {
+    const segments = [
+      { startedAt: 1000, endedAt: 2000 },
+      { startedAt: 5000, endedAt: 6000 },
+    ];
+    const events = samplesToEventsInSegments([at(1000, 1), at(3000, 2), at(5000, 3)], segments);
+    expect(events.map((e) => e.x)).toEqual([1, 3]);
+  });
+
+  it("starts each later segment where the earlier ones end on the video's clock", () => {
+    const segments = [
+      { startedAt: 1000, endedAt: 2000 },
+      { startedAt: 5000, endedAt: 6000 },
+    ];
+    const events = samplesToEventsInSegments([at(1000, 1), at(5500, 2)], segments);
+    expect(events.find((e) => e.x === 2)?.time_ms).toBe(1000 + 500);
+  });
+
+  it("uses a segment's real video length for the offsets when it is known", () => {
+    const segments = [
+      { startedAt: 1000, endedAt: 2600, videoMs: 1770 },
+      { startedAt: 5000, endedAt: 6600, videoMs: 1770 },
+    ];
+    const events = samplesToEventsInSegments([at(1000, 1), at(5500, 2)], segments);
+    expect(events.find((e) => e.x === 2)?.time_ms).toBe(1770 + 500);
+  });
+
+  it("closes a button still held at the end", () => {
+    const segments = [
+      { startedAt: 1000, endedAt: 2000 },
+      { startedAt: 5000, endedAt: 6000 },
+    ];
+    const events = samplesToEventsInSegments([at(1000, 1, 0), at(5200, 2, 1)], segments);
+    const downs = events.filter((e) => e.kind === "down").length;
+    const ups = events.filter((e) => e.kind === "up").length;
+    expect(downs).toBe(1);
+    expect(ups).toBe(1);
+  });
+
+  it("returns nothing when there are no segments", () => {
+    expect(samplesToEventsInSegments([at(1000, 1)], [])).toEqual([]);
   });
 });

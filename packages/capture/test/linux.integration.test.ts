@@ -168,6 +168,57 @@ describe.skipIf(!enabled)("Linux capture on a virtual display", () => {
     expect(decodes(out)).toBe(true);
   });
 
+  it("pauses and resumes: the pause is left out of the video and no segment files are left behind", async () => {
+    const out = join(dir, "paused.mp4");
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const t0 = Date.now();
+    const session = await startCapture({ outPath: out, xDisplay: display.display, fps: 30 });
+    await wait(1000);
+    await session.pause();
+    await session.pause(); // pausing twice does nothing
+    await wait(2000);
+    await session.resume();
+    await session.resume(); // resuming a running capture does nothing
+    await wait(1000);
+    const result = await session.stop();
+    const wallSec = (Date.now() - t0) / 1000;
+
+    expect(decodes(out)).toBe(true);
+    const info = ffprobe(out);
+    expect(info.codec).toBe("h264");
+    // Each segment runs a little longer than the time waited, so allow for that,
+    // but the 2 s pause must be (nearly) all gone.
+    expect(info.duration).toBeGreaterThan(1.5);
+    expect(info.duration).toBeLessThan(wallSec - 1.5);
+    expect(Math.abs(result.durationMs - info.duration * 1000)).toBeLessThan(300);
+    for (const e of result.interactions) {
+      expect(e.time_ms).toBeGreaterThanOrEqual(0);
+      expect(e.time_ms).toBeLessThanOrEqual(result.durationMs);
+    }
+    expect(readdirSync(dir).filter((f) => f.includes("paused.mp4"))).toEqual(["paused.mp4"]);
+  }, 30000);
+
+  it("stops while paused, and rejects pause() once stopped", async () => {
+    const out = join(dir, "stop-while-paused.mp4");
+    const session = await startCapture({ outPath: out, xDisplay: display.display, fps: 30 });
+    await new Promise((r) => setTimeout(r, 1000));
+    await session.pause();
+    const result = await session.stop();
+    expect(decodes(out)).toBe(true);
+    expect(result.durationMs).toBeGreaterThan(500);
+    await expect(session.pause()).rejects.toThrow(/already stopped/);
+    expect(readdirSync(dir).filter((f) => f.includes("stop-while-paused.mp4"))).toEqual(["stop-while-paused.mp4"]);
+  }, 30000);
+
+  it("aborts while paused without leaving files", async () => {
+    const out = join(dir, "abort-while-paused.mp4");
+    const session = await startCapture({ outPath: out, xDisplay: display.display, fps: 30 });
+    await new Promise((r) => setTimeout(r, 800));
+    await session.pause();
+    await session.abort();
+    expect(readdirSync(dir).filter((f) => f.includes("abort-while-paused.mp4"))).toEqual([]);
+  }, 30000);
+
   it("aborts without leaving a file", async () => {
     const out = join(dir, "aborted.mp4");
     const session = await startCapture({ outPath: out, xDisplay: display.display });

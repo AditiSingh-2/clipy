@@ -118,6 +118,48 @@ export function samplesToEvents(samples: readonly PointerSample[], startedAt: nu
   return events;
 }
 
+/** One stretch of recording between a start (or resume) and a pause (or stop). */
+export interface RecordedSegment {
+  /** Epoch ms when the segment's ffmpeg started. */
+  startedAt: number;
+  /** Epoch ms when it stopped. */
+  endedAt: number;
+  /**
+   * The segment's real length in the video, when known. The video can run
+   * longer than the wall clock says, so this is preferred for the offsets.
+   */
+  videoMs?: number;
+}
+
+/**
+ * Like samplesToEvents, for a capture that was paused. Each segment starts on
+ * the video's clock where the earlier segments end, so the time spent paused
+ * is not counted. Samples taken while paused are dropped.
+ */
+export function samplesToEventsInSegments(samples: readonly PointerSample[], segments: readonly RecordedSegment[]): InteractionEvent[] {
+  if (segments.length === 0) return [];
+  const offsets: number[] = [];
+  let total = 0;
+  for (const seg of segments) {
+    offsets.push(total);
+    total += Math.max(0, seg.videoMs ?? seg.endedAt - seg.startedAt);
+  }
+  const first = segments[0].startedAt;
+  const mapped: PointerSample[] = [];
+  let i = 0;
+  for (const s of [...samples].sort((a, b) => a.t - b.t)) {
+    if (s.t < first) {
+      mapped.push({ ...s, t: s.t - first }); // before the video: samplesToEvents uses the last one as the start position
+      continue;
+    }
+    while (i < segments.length && s.t > segments[i].endedAt) i++;
+    if (i >= segments.length) break;
+    if (s.t < segments[i].startedAt) continue; // taken while paused
+    mapped.push({ ...s, t: offsets[i] + (s.t - segments[i].startedAt) });
+  }
+  return samplesToEvents(mapped, 0, total);
+}
+
 // ---------------------------------------------------------------------------
 // Running a helper
 // ---------------------------------------------------------------------------
