@@ -472,10 +472,11 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
       if ((statOrNull(segmentFiles[i])?.size ?? 0) > 0) kept.push(i);
     }
     if (kept.length === 0) throw new Error(`ffmpeg wrote no video${tail(current.stderr()) ? `:\n${tail(current.stderr())}` : ""}`);
-    for (const i of kept) {
-      const info = await probe(segmentFiles[i], realRunner, env);
-      if (info?.durationMs != null) segments[i].videoMs = info.durationMs;
-    }
+    const infos = await Promise.all(kept.map((i) => probe(segmentFiles[i], realRunner, env)));
+    kept.forEach((i, n) => {
+      const durationMs = infos[n]?.durationMs;
+      if (durationMs != null) segments[i].videoMs = durationMs;
+    });
     if (kept.length === 1) renameSync(segmentFiles[kept[0]], outPath);
     else await concatSegments(ffmpeg, kept.map((i) => segmentFiles[i]), outPath, segDir, env);
     const keptSegments = kept.map((i) => segments[i]);
